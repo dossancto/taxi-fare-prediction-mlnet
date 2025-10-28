@@ -1,0 +1,108 @@
+using Microsoft.ML;
+using Microsoft.ML.Data;
+
+using TaxiApi.Dtos;
+
+namespace TaxiApi;
+
+public class TaxiPredictService
+{
+    private readonly MLContext _mlContext;
+
+    private static readonly string BaseDatasetsRelativePath = @"../../../../Data";
+    private static readonly string TrainDataRelativePath = $"{BaseDatasetsRelativePath}/taxi-fare-full.csv";
+    // private static readonly string TestDataRelativePath = $"{BaseDatasetsRelativePath}/taxi-fare-test.csv";
+
+    private static readonly string TrainDataPath = GetAbsolutePath(TrainDataRelativePath);
+    // private static readonly string TestDataPath = GetAbsolutePath(TestDataRelativePath);
+
+    private static readonly string BaseModelsRelativePath = @"../../../../MLModels";
+    private static readonly string ModelRelativePath = $"{BaseModelsRelativePath}/TaxiFareModel.zip";
+
+    private static readonly string ModelPath = GetAbsolutePath(ModelRelativePath);
+
+    public TaxiPredictService()
+    {
+        _mlContext = new(1);
+
+        BuildTrainEvaluateAndSaveModel(
+            mlContext: _mlContext
+        );
+    }
+
+    private static ITransformer BuildTrainEvaluateAndSaveModel(MLContext mlContext)
+    {
+        // STEP 1: Common data loading configuration
+        IDataView baseTrainingDataView = mlContext.Data.LoadFromTextFile<TaxiTrip>(TrainDataPath, hasHeader: true, separatorChar: ',');
+        // IDataView testDataView = mlContext.Data.LoadFromTextFile<TaxiTrip>(testDataPath, hasHeader: true, separatorChar: ',');
+
+        //Sample code of removing extreme data like "outliers" for FareAmounts higher than $150 and lower than $1 which can be error-data 
+        var cnt = baseTrainingDataView.GetColumn<float>(nameof(TaxiTrip.FareAmount)).Count();
+        IDataView trainingDataView = mlContext.Data.FilterRowsByColumn(baseTrainingDataView, nameof(TaxiTrip.FareAmount), lowerBound: 1, upperBound: 150);
+        var cnt2 = trainingDataView.GetColumn<float>(nameof(TaxiTrip.FareAmount)).Count();
+
+        // STEP 2: Common data process configuration with pipeline data transformations
+        var dataProcessPipeline = mlContext.Transforms.CopyColumns(outputColumnName: "Label", inputColumnName: nameof(TaxiTrip.FareAmount))
+                        .Append(mlContext.Transforms.Categorical.OneHotEncoding(outputColumnName: "VendorIdEncoded", inputColumnName: nameof(TaxiTrip.VendorId)))
+                        .Append(mlContext.Transforms.Categorical.OneHotEncoding(outputColumnName: "RateCodeEncoded", inputColumnName: nameof(TaxiTrip.RateCode)))
+                        .Append(mlContext.Transforms.Categorical.OneHotEncoding(outputColumnName: "PaymentTypeEncoded", inputColumnName: nameof(TaxiTrip.PaymentType)))
+                        .Append(mlContext.Transforms.NormalizeMeanVariance(outputColumnName: nameof(TaxiTrip.PassengerCount)))
+                        .Append(mlContext.Transforms.NormalizeMeanVariance(outputColumnName: nameof(TaxiTrip.TripTime)))
+                        .Append(mlContext.Transforms.NormalizeMeanVariance(outputColumnName: nameof(TaxiTrip.TripDistance)))
+                        .Append(mlContext.Transforms.Concatenate(outputColumnName: "Features",
+                        "VendorIdEncoded", "RateCodeEncoded", "PaymentTypeEncoded", nameof(TaxiTrip.PassengerCount)
+                        , nameof(TaxiTrip.TripTime), nameof(TaxiTrip.TripDistance)));
+
+        // (OPTIONAL) Peek data (such as 5 records) in training DataView after applying the ProcessPipeline's transformations into "Features" 
+        // ConsoleHelper.PeekDataViewInConsole(mlContext, trainingDataView, dataProcessPipeline, 5);
+        // ConsoleHelper.PeekVectorColumnDataInConsole(mlContext, "Features", trainingDataView, dataProcessPipeline, 5);
+
+        // STEP 3: Set the training algorithm, then create and config the modelBuilder - Selected Trainer (SDCA Regression algorithm)                            
+        var trainer = mlContext.Regression.Trainers.Sdca(labelColumnName: "Label", featureColumnName: "Features");
+        var trainingPipeline = dataProcessPipeline.Append(trainer);
+
+        // STEP 4: Train the model fitting to the DataSet
+        //The pipeline is trained on the dataset that has been loaded and transformed.
+        Console.WriteLine("=============== Training the model ===============");
+        var trainedModel = trainingPipeline.Fit(trainingDataView);
+
+        // STEP 5: Evaluate the model and show accuracy stats
+        Console.WriteLine("===== Evaluating Model's accuracy with Test data =====");
+
+        // IDataView predictions = trainedModel.Transform(testDataView);
+        // var metrics = mlContext.Regression.Evaluate(predictions, labelColumnName: "Label", scoreColumnName: "Score");
+
+        // Common.ConsoleHelper.PrintRegressionMetrics(trainer.ToString(), metrics);
+
+        // STEP 6: Save/persist the trained model to a .ZIP file
+        mlContext.Model.Save(trainedModel, trainingDataView.Schema, ModelPath);
+
+        Console.WriteLine("The model is saved to {0}", ModelPath);
+
+        return trainedModel;
+    }
+
+    public static string GetAbsolutePath(string relativePath)
+    {
+        FileInfo _dataRoot = new FileInfo(typeof(Program).Assembly.Location);
+        string assemblyFolderPath = _dataRoot.Directory.FullName;
+
+        string fullPath = Path.Combine(assemblyFolderPath, relativePath);
+
+        return fullPath;
+    }
+
+    public async Task<TaxiTripFarePrediction> PredictAsync(TaxiTrip taxiTrip)
+    {
+        var trainedModel = _mlContext.Model.Load(ModelPath, out var modelInputSchema);
+
+        // Create prediction engine related to the loaded trained model
+        var predEngine = _mlContext.Model
+          .CreatePredictionEngine<TaxiTrip, TaxiTripFarePrediction>(trainedModel);
+
+        //Score
+        var resultprediction = predEngine.Predict(taxiTrip);
+
+        return resultprediction;
+    }
+}
